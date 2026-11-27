@@ -1,6 +1,6 @@
 // The action's entry point. runAction takes its environment, fetch and output sink as arguments, so the
 // tests drive the OIDC request and both output writes without a runner. main() wires the real ones.
-import { appendFileSync } from "node:fs";
+import { appendFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { ciAudience, exchangeOidcForAccessToken } from "./exchange.mjs";
 
@@ -42,7 +42,11 @@ export async function runAction({ env, fetchImpl, output }) {
 }
 
 // Runs only when this file is the process entry point, never when a test imports it.
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+const isMain = process.argv[1] && (
+  import.meta.url === pathToFileURL(process.argv[1]).href ||
+  import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
+);
+if (isMain) {
   await runAction({
     env: process.env,
     fetchImpl: fetch,

@@ -2,6 +2,87 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { compileScenario } from "./scenario.mjs";
+
+// An input is set iff its value is a non-empty string: action.yml forwards every input, empty or not.
+const isSet = (v) => v !== undefined && v !== "";
+
+// The first set value of an action input (INPUT_<NAME>) or its VIRTMCU_* twin.
+function readInput(env, inputName, twinName) {
+  for (const v of [env[`INPUT_${inputName.toUpperCase()}`], env[twinName]]) {
+    if (isSet(v)) return v;
+  }
+  return undefined;
+}
+
+// Inputs that shape the run request; a scenario file declares all of them, so none may accompany it.
+const RUN_SHAPING_INPUTS = [
+  ["world", "VIRTMCU_WORLD"],
+  ["firmware", "VIRTMCU_FIRMWARE"],
+  ["console-input", "VIRTMCU_CONSOLE_INPUT"],
+  ["pass-regex", "VIRTMCU_PASS_REGEX"],
+  ["fail-regex", "VIRTMCU_FAIL_REGEX"],
+  ["timeout-vtime-ms", "VIRTMCU_TIMEOUT_VTIME_MS"],
+  ["quantum-ns", "VIRTMCU_QUANTUM_NS"],
+];
+
+function parseConsoleInput(raw) {
+  if (raw === undefined) return undefined;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw.trim());
+  } catch (e) {
+    throw new Error(`invalid console_input JSON: ${e.message}`);
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error("console_input must be a JSON array of entries");
+  }
+  return parsed;
+}
+
+// The run spec in plan form (compileScenario's shape) plus the root its relative firmware paths resolve against.
+function resolveRunSpec(env) {
+  const scenarioPath = readInput(env, "scenario", "VIRTMCU_SCENARIO");
+  if (scenarioPath !== undefined) {
+    const conflicts = RUN_SHAPING_INPUTS.filter(([name, twin]) => readInput(env, name, twin) !== undefined).map(
+      ([name]) => name,
+    );
+    if (conflicts.length > 0) {
+      throw new Error(`Cannot specify both scenario and run-shaping inputs (${conflicts.join(", ")})`);
+    }
+    const fullPath = path.resolve(scenarioPath);
+    const plan = compileScenario(fs.readFileSync(fullPath, "utf8"));
+    // A path written inside a file is relative to that file, not to the job's working directory.
+    return { plan, firmwareRoot: env.VIRTMCU_FIRMWARE_ROOT || path.dirname(fullPath) };
+  }
+
+  const world = readInput(env, "world", "VIRTMCU_WORLD");
+  if (world === undefined) throw new Error("INPUT_WORLD or VIRTMCU_WORLD (or INPUT_SCENARIO) is required");
+  const plan = {
+    name: world,
+    world,
+    firmware: readInput(env, "firmware", "VIRTMCU_FIRMWARE"),
+    timeout_vtime_ms: Number(readInput(env, "timeout-vtime-ms", "VIRTMCU_TIMEOUT_VTIME_MS") ?? 60000),
+    pass_regex: readInput(env, "pass-regex", "VIRTMCU_PASS_REGEX"),
+    fail_regex: readInput(env, "fail-regex", "VIRTMCU_FAIL_REGEX"),
+    console_input: parseConsoleInput(readInput(env, "console-input", "VIRTMCU_CONSOLE_INPUT")),
+    quantum_ns: readInput(env, "quantum-ns", "VIRTMCU_QUANTUM_NS") !== undefined ? Number(readInput(env, "quantum-ns", "VIRTMCU_QUANTUM_NS")) : undefined,
+  };
+  return { plan, firmwareRoot: env.VIRTMCU_FIRMWARE_ROOT || process.cwd() };
+}
+
+// The POST /v1/runs body for a plan; firmware paths resolve through parseFirmware, the one path rule.
+function buildRunBody(plan, firmwareRoot) {
+  return {
+    world: plan.world,
+    firmware: parseFirmware(plan.firmware, firmwareRoot),
+    timeout_vtime_ms: plan.timeout_vtime_ms,
+    ...(plan.pass_regex !== undefined ? { pass_regex: plan.pass_regex } : {}),
+    ...(plan.fail_regex !== undefined ? { fail_regex: plan.fail_regex } : {}),
+    ...(plan.console_input?.length ? { console_input: plan.console_input } : {}),
+    ...(plan.quantum_ns !== undefined ? { quantum_ns: plan.quantum_ns } : {}),
+  };
+}
 
 export function escapeXml(s) {
   return String(s)
@@ -52,7 +133,24 @@ ${failureElement}      <system-out>${escapedConsole}</system-out>
 `;
 }
 
-export function formatSummary({ outcome, exitCode, finalVtimeNs = 0, fault = null, artifacts = [] }) {
+export const WIRESHARK_UAT_NAME = "ieee802154_keys.uat";
+
+// Wireshark's `ieee802154_keys` UAT (key, key index, key hash) for every distinct Thread network key the
+// scenario's console input declares via `dataset networkkey <32 hex>` or `networkkey <32 hex>`; null when it declares none.
+// "Thread hash" makes Wireshark derive the MLE and MAC keys from the network key itself.
+export function wiresharkKeyFile(consoleInput) {
+  const keys = new Set();
+  for (const entry of consoleInput ?? []) {
+    const text = entry.data ?? entry.line ?? "";
+    for (const m of String(text).matchAll(/(?:dataset\s+networkkey|networkkey)\s+([0-9a-fA-F]{32})/g)) {
+      keys.add(m[1].toLowerCase());
+    }
+  }
+  if (keys.size === 0) return null;
+  return [...keys].map((k) => `"${k}","1","Thread hash"\n`).join("");
+}
+
+export function formatSummary({ outcome, exitCode, finalVtimeNs = 0, fault = null, artifacts = [], tsharkCommand = null }) {
   let out = "# VirtMCU Simulation Run Summary\n\n";
   out += `- **Outcome**: ${outcome}\n`;
   out += `- **Exit Code**: ${exitCode}\n`;
@@ -72,6 +170,12 @@ export function formatSummary({ outcome, exitCode, finalVtimeNs = 0, fault = nul
     for (const art of sorted) {
       out += `- [${art}](${art})\n`;
     }
+  }
+
+  if (tsharkCommand) {
+    out += "\n## Decrypting sim.pcap\n\n";
+    out += `The scenario's Thread network key is in \`${WIRESHARK_UAT_NAME}\`:\n\n`;
+    out += `\`\`\`\n${tsharkCommand}\n\`\`\`\n`;
   }
 
   return out;
@@ -159,6 +263,7 @@ export async function pollRun({
 }) {
   const url = `${api.replace(/\/+$/, "")}/v1/runs/${runId}`;
   const start = Date.now();
+  let currentIntervalMs = Math.min(50, pollIntervalMs);
 
   while (true) {
     if (Date.now() - start > pollTimeoutMs) {
@@ -186,7 +291,8 @@ export async function pollRun({
       return data;
     }
 
-    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    await new Promise((resolve) => setTimeout(resolve, currentIntervalMs));
+    currentIntervalMs = Math.min(currentIntervalMs * 2, pollIntervalMs);
   }
 }
 
@@ -229,6 +335,10 @@ export async function downloadArtifacts({
   }
 }
 
+function sanitizeArtifactName(name) {
+  return String(name).replace(/[:/\\?"<>|*]/g, "-");
+}
+
 export async function runCase({
   env = process.env,
   fetchImpl = fetch,
@@ -236,54 +346,28 @@ export async function runCase({
   pollIntervalMs = 1000,
   pollTimeoutMs = 300000,
 }) {
-  const api = env.INPUT_API || env.VIRTMCU_API;
+  const api = readInput(env, "api", "VIRTMCU_API");
   if (!api) throw new Error("INPUT_API or VIRTMCU_API is required");
 
-  const accessToken = env["INPUT_ACCESS-TOKEN"] || env.VIRTMCU_ACCESS_TOKEN;
+  const accessToken = readInput(env, "access-token", "VIRTMCU_ACCESS_TOKEN");
   if (!accessToken) throw new Error("INPUT_ACCESS-TOKEN or VIRTMCU_ACCESS_TOKEN is required");
 
-  const world = env.INPUT_WORLD || env.VIRTMCU_WORLD;
-  if (!world) throw new Error("INPUT_WORLD or VIRTMCU_WORLD is required");
-
-  const firmwareInput = env.INPUT_FIRMWARE || env.VIRTMCU_FIRMWARE;
-  const firmwareRoot = env.VIRTMCU_FIRMWARE_ROOT || process.cwd();
-  const firmwareMap = parseFirmware(firmwareInput, firmwareRoot);
-
-  const timeoutVtimeMs = Number(env["INPUT_TIMEOUT-VTIME-MS"] || env.VIRTMCU_TIMEOUT_VTIME_MS || 60000);
-  const passRegex = env["INPUT_PASS-REGEX"] || env.VIRTMCU_PASS_REGEX || undefined;
-  const failRegex = env["INPUT_FAIL-REGEX"] || env.VIRTMCU_FAIL_REGEX || undefined;
-  const consoleInputRaw = env["INPUT_CONSOLE-INPUT"] || env.VIRTMCU_CONSOLE_INPUT || undefined;
-  let consoleInput = undefined;
-  if (consoleInputRaw !== undefined && consoleInputRaw !== "") {
-    if (typeof consoleInputRaw === "string") {
-      let parsed;
-      try {
-        parsed = JSON.parse(consoleInputRaw.trim());
-      } catch (e) {
-        throw new Error(`invalid console_input JSON: ${e.message}`);
-      }
-      if (!Array.isArray(parsed)) {
-        throw new Error("console_input must be a JSON array of entries");
-      }
-      consoleInput = parsed;
-    } else if (Array.isArray(consoleInputRaw)) {
-      consoleInput = consoleInputRaw;
-    } else {
-      throw new Error("console_input must be a JSON array of entries");
+  const pollTimeoutEnv = readInput(env, "poll-timeout-ms", "VIRTMCU_POLL_TIMEOUT_MS");
+  if (pollTimeoutEnv) {
+    const parsed = parseInt(pollTimeoutEnv, 10);
+    if (!Number.isNaN(parsed) && parsed > 0) {
+      pollTimeoutMs = parsed;
     }
   }
-  const outDir = env["INPUT_OUT-DIR"] || env.VIRTMCU_OUT_DIR || "out";
 
+  const { plan, firmwareRoot } = resolveRunSpec(env);
+  if (output?.set) {
+    output.set("run-name", sanitizeArtifactName(plan.name));
+  }
+  const body = buildRunBody(plan, firmwareRoot);
+
+  const outDir = readInput(env, "out-dir", "VIRTMCU_OUT_DIR") ?? "out";
   fs.mkdirSync(outDir, { recursive: true });
-
-  const body = {
-    world,
-    firmware: firmwareMap,
-    timeout_vtime_ms: timeoutVtimeMs,
-    ...(passRegex ? { pass_regex: passRegex } : {}),
-    ...(failRegex ? { fail_regex: failRegex } : {}),
-    ...(consoleInput ? { console_input: consoleInput } : {}),
-  };
 
   const runId = await submitRun({ api, accessToken, body, fetchImpl });
   if (output?.set) {
@@ -334,12 +418,22 @@ export async function runCase({
   });
   fs.writeFileSync(path.join(outDir, "junit.xml"), junitXml);
 
+  let tsharkCommand = null;
+  const keyFile = wiresharkKeyFile(plan.console_input);
+  if (keyFile !== null) {
+    fs.writeFileSync(path.join(outDir, WIRESHARK_UAT_NAME), keyFile);
+    const pcapLink = runResult.result?.artifact_names?.["sim.pcap"];
+    const pcap = pcapLink ? path.join("artifacts", path.basename(pcapLink)) : "artifacts/<sim.pcap digest>";
+    tsharkCommand = `tshark -o "uat:ieee802154_keys:${WIRESHARK_UAT_NAME}" -o wpan.802154_fcs_ok:FALSE -r ${pcap} -Y mle`;
+  }
+
   const summaryMd = formatSummary({
     outcome,
     exitCode,
     finalVtimeNs,
     fault,
     artifacts: artifactList,
+    tsharkCommand,
   });
   fs.writeFileSync(path.join(outDir, "summary.md"), summaryMd);
 
@@ -360,7 +454,11 @@ export async function runCase({
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+const isMain = process.argv[1] && (
+  import.meta.url === pathToFileURL(process.argv[1]).href ||
+  import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href
+);
+if (isMain) {
   const outputSink = {
     set: (k, v) => {
       const outputFile = process.env.GITHUB_OUTPUT;

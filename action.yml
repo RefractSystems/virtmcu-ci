@@ -19,6 +19,10 @@ inputs:
   world:
     description: Registered catalog world identifier.
     required: false
+  scenario:
+    description: Path to a virtmcu-scenario.toml file. Mutually exclusive with world, firmware, console-input, pass-regex, fail-regex, timeout-vtime-ms.
+    required: false
+    default: ""
   firmware:
     description: Firmware ELF path(s), as a file path or node-to-path JSON/YAML mapping.
     required: false
@@ -33,6 +37,9 @@ inputs:
     required: false
   console-input:
     description: Console input entries as a JSON string, sent to nodes at declared virtual times.
+    required: false
+  quantum-ns:
+    description: Virtual-time quantum size in nanoseconds.
     required: false
   out-dir:
     description: Directory to write downloaded artifacts and reports.
@@ -51,6 +58,9 @@ outputs:
   exit-code:
     description: The exit code of the simulation run.
     value: ${{ steps.run.outputs.exit-code }}
+  run-name:
+    description: The name of the run (scenario name or world).
+    value: ${{ steps.run.outputs.run-name }}
 runs:
   using: composite
   steps:
@@ -63,7 +73,7 @@ runs:
         INPUT_TOKEN-ENDPOINT: ${{ inputs.token-endpoint }}
         INPUT_RESOURCE: ${{ inputs.resource }}
     - id: run
-      if: ${{ inputs.world != '' }}
+      if: ${{ inputs.world != '' || inputs.scenario != '' }}
       shell: bash
       run: node "$GITHUB_ACTION_PATH/run.mjs"
       env:
@@ -71,13 +81,15 @@ runs:
         INPUT_ACCESS-TOKEN: ${{ inputs.access-token || steps.exchange.outputs.access-token }}
         INPUT_WORLD: ${{ inputs.world }}
         INPUT_FIRMWARE: ${{ inputs.firmware }}
+        INPUT_SCENARIO: ${{ inputs.scenario }}
         INPUT_TIMEOUT-VTIME-MS: ${{ inputs.timeout-vtime-ms }}
         INPUT_PASS-REGEX: ${{ inputs.pass-regex }}
         INPUT_FAIL-REGEX: ${{ inputs.fail-regex }}
         INPUT_CONSOLE-INPUT: ${{ inputs.console-input }}
+        INPUT_QUANTUM-NS: ${{ inputs.quantum-ns }}
         INPUT_OUT-DIR: ${{ inputs.out-dir }}
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-      if: ${{ always() && inputs.world != '' }}
+      if: ${{ always() && (inputs.world != '' || inputs.scenario != '') }}
       with:
-        name: ${{ inputs.world }}
+        name: ${{ steps.run.outputs.run-name || inputs.world || 'virtmcu-scenario' }}
         path: ${{ inputs.out-dir || 'out' }}/
