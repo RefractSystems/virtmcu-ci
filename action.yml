@@ -20,7 +20,7 @@ inputs:
     description: Registered catalog world identifier.
     required: false
   scenario:
-    description: Path to a virtmcu-scenario.toml file. Mutually exclusive with world, firmware, console-input, pass-regex, fail-regex, timeout-vtime-ms.
+    description: Path to a .usda scenario file. Mutually exclusive with world, console-input, pass-regex, fail-regex, timeout-vtime-ms, quantum-ns, grant-policy.
     required: false
     default: ""
   firmware:
@@ -32,14 +32,23 @@ inputs:
   pass-regex:
     description: Pass regex evaluated against guest console output.
     required: false
+  pass-regex-node:
+    description: Target node selector ("*" or node index/name) for pass-regex.
+    required: false
   fail-regex:
     description: Fail regex evaluated against guest console output.
+    required: false
+  fail-regex-node:
+    description: Target node selector ("*" or node index/name) for fail-regex.
     required: false
   console-input:
     description: Console input entries as a JSON string, sent to nodes at declared virtual times.
     required: false
   quantum-ns:
     description: Virtual-time quantum size in nanoseconds.
+    required: false
+  grant-policy:
+    description: Coordinator quantum grant sizing policy (flat, wide, or verdict_aligned).
     required: false
   out-dir:
     description: Directory to write downloaded artifacts and reports.
@@ -84,9 +93,12 @@ runs:
         INPUT_SCENARIO: ${{ inputs.scenario }}
         INPUT_TIMEOUT-VTIME-MS: ${{ inputs.timeout-vtime-ms }}
         INPUT_PASS-REGEX: ${{ inputs.pass-regex }}
+        INPUT_PASS-REGEX-NODE: ${{ inputs.pass-regex-node }}
         INPUT_FAIL-REGEX: ${{ inputs.fail-regex }}
+        INPUT_FAIL-REGEX-NODE: ${{ inputs.fail-regex-node }}
         INPUT_CONSOLE-INPUT: ${{ inputs.console-input }}
         INPUT_QUANTUM-NS: ${{ inputs.quantum-ns }}
+        INPUT_GRANT-POLICY: ${{ inputs.grant-policy }}
         INPUT_OUT-DIR: ${{ inputs.out-dir }}
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       if: ${{ always() && (inputs.world != '' || inputs.scenario != '') }}

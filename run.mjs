@@ -2,7 +2,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { compileScenario } from "./scenario.mjs";
+
+// Canonical snake_case wire strings (GrantPolicy::as_str()).
+export const VALID_GRANT_POLICIES = new Set(["flat", "wide", "verdict_aligned"]);
 
 // An input is set iff its value is a non-empty string: action.yml forwards every input, empty or not.
 const isSet = (v) => v !== undefined && v !== "";
@@ -15,16 +17,28 @@ function readInput(env, inputName, twinName) {
   return undefined;
 }
 
-// Inputs that shape the run request; a scenario file declares all of them, so none may accompany it.
+// Inputs that shape the run request; a .usda scenario file declares all of them (except firmware), so none may accompany it.
 const RUN_SHAPING_INPUTS = [
   ["world", "VIRTMCU_WORLD"],
-  ["firmware", "VIRTMCU_FIRMWARE"],
   ["console-input", "VIRTMCU_CONSOLE_INPUT"],
   ["pass-regex", "VIRTMCU_PASS_REGEX"],
+  ["pass-regex-node", "VIRTMCU_PASS_REGEX_NODE"],
   ["fail-regex", "VIRTMCU_FAIL_REGEX"],
+  ["fail-regex-node", "VIRTMCU_FAIL_REGEX_NODE"],
   ["timeout-vtime-ms", "VIRTMCU_TIMEOUT_VTIME_MS"],
   ["quantum-ns", "VIRTMCU_QUANTUM_NS"],
+  ["grant-policy", "VIRTMCU_GRANT_POLICY"],
 ];
+
+function parseGrantPolicy(raw) {
+  if (raw === undefined) return undefined;
+  if (!VALID_GRANT_POLICIES.has(raw)) {
+    throw new Error(
+      `invalid grant_policy '${raw}' (must be one of ${[...VALID_GRANT_POLICIES].join(", ")})`,
+    );
+  }
+  return raw;
+}
 
 function parseConsoleInput(raw) {
   if (raw === undefined) return undefined;
@@ -40,7 +54,7 @@ function parseConsoleInput(raw) {
   return parsed;
 }
 
-// The run spec in plan form (compileScenario's shape) plus the root its relative firmware paths resolve against.
+// The run spec in plan form plus the root its relative firmware paths resolve against.
 function resolveRunSpec(env) {
   const scenarioPath = readInput(env, "scenario", "VIRTMCU_SCENARIO");
   if (scenarioPath !== undefined) {
@@ -50,10 +64,25 @@ function resolveRunSpec(env) {
     if (conflicts.length > 0) {
       throw new Error(`Cannot specify both scenario and run-shaping inputs (${conflicts.join(", ")})`);
     }
+    if (!scenarioPath.endsWith(".usda")) {
+      throw new Error(
+        `Unsupported scenario format (expected .usda, got '${scenarioPath}'): TOML scenario files are no longer supported`,
+      );
+    }
+    const firmware = readInput(env, "firmware", "VIRTMCU_FIRMWARE");
+    if (firmware === undefined) {
+      throw new Error("INPUT_FIRMWARE or VIRTMCU_FIRMWARE is required when INPUT_SCENARIO is specified");
+    }
     const fullPath = path.resolve(scenarioPath);
-    const plan = compileScenario(fs.readFileSync(fullPath, "utf8"));
-    // A path written inside a file is relative to that file, not to the job's working directory.
-    return { plan, firmwareRoot: env.VIRTMCU_FIRMWARE_ROOT || path.dirname(fullPath) };
+    const scenario_usda = fs.readFileSync(fullPath, "utf8");
+    return {
+      plan: {
+        name: path.basename(fullPath, ".usda"),
+        scenario_usda,
+        firmware,
+      },
+      firmwareRoot: env.VIRTMCU_FIRMWARE_ROOT || process.cwd(),
+    };
   }
 
   const world = readInput(env, "world", "VIRTMCU_WORLD");
@@ -64,23 +93,35 @@ function resolveRunSpec(env) {
     firmware: readInput(env, "firmware", "VIRTMCU_FIRMWARE"),
     timeout_vtime_ms: Number(readInput(env, "timeout-vtime-ms", "VIRTMCU_TIMEOUT_VTIME_MS") ?? 60000),
     pass_regex: readInput(env, "pass-regex", "VIRTMCU_PASS_REGEX"),
+    pass_regex_node: readInput(env, "pass-regex-node", "VIRTMCU_PASS_REGEX_NODE"),
     fail_regex: readInput(env, "fail-regex", "VIRTMCU_FAIL_REGEX"),
+    fail_regex_node: readInput(env, "fail-regex-node", "VIRTMCU_FAIL_REGEX_NODE"),
     console_input: parseConsoleInput(readInput(env, "console-input", "VIRTMCU_CONSOLE_INPUT")),
     quantum_ns: readInput(env, "quantum-ns", "VIRTMCU_QUANTUM_NS") !== undefined ? Number(readInput(env, "quantum-ns", "VIRTMCU_QUANTUM_NS")) : undefined,
+    grant_policy: parseGrantPolicy(readInput(env, "grant-policy", "VIRTMCU_GRANT_POLICY")),
   };
   return { plan, firmwareRoot: env.VIRTMCU_FIRMWARE_ROOT || process.cwd() };
 }
 
 // The POST /v1/runs body for a plan; firmware paths resolve through parseFirmware, the one path rule.
 function buildRunBody(plan, firmwareRoot) {
+  if (plan.scenario_usda !== undefined) {
+    return {
+      scenario_usda: plan.scenario_usda,
+      firmware: parseFirmware(plan.firmware, firmwareRoot),
+    };
+  }
   return {
     world: plan.world,
     firmware: parseFirmware(plan.firmware, firmwareRoot),
     timeout_vtime_ms: plan.timeout_vtime_ms,
     ...(plan.pass_regex !== undefined ? { pass_regex: plan.pass_regex } : {}),
+    ...(plan.pass_regex_node !== undefined ? { pass_regex_node: plan.pass_regex_node } : {}),
     ...(plan.fail_regex !== undefined ? { fail_regex: plan.fail_regex } : {}),
+    ...(plan.fail_regex_node !== undefined ? { fail_regex_node: plan.fail_regex_node } : {}),
     ...(plan.console_input?.length ? { console_input: plan.console_input } : {}),
     ...(plan.quantum_ns !== undefined ? { quantum_ns: plan.quantum_ns } : {}),
+    ...(plan.grant_policy !== undefined ? { grant_policy: plan.grant_policy } : {}),
   };
 }
 
@@ -250,7 +291,11 @@ export async function submitRun({ api, accessToken, body, fetchImpl = fetch }) {
   if (!runId) {
     throw new Error("API returned no run_id in response");
   }
-  return runId;
+  return {
+    runId,
+    scenarioName: data.scenario_name,
+    consoleInput: data.console_input,
+  };
 }
 
 export async function pollRun({
@@ -361,16 +406,14 @@ export async function runCase({
   }
 
   const { plan, firmwareRoot } = resolveRunSpec(env);
-  if (output?.set) {
-    output.set("run-name", sanitizeArtifactName(plan.name));
-  }
   const body = buildRunBody(plan, firmwareRoot);
 
   const outDir = readInput(env, "out-dir", "VIRTMCU_OUT_DIR") ?? "out";
   fs.mkdirSync(outDir, { recursive: true });
 
-  const runId = await submitRun({ api, accessToken, body, fetchImpl });
+  const { runId, scenarioName, consoleInput } = await submitRun({ api, accessToken, body, fetchImpl });
   if (output?.set) {
+    output.set("run-name", sanitizeArtifactName(scenarioName || plan.name));
     output.set("run-id", runId);
   }
 
@@ -419,7 +462,7 @@ export async function runCase({
   fs.writeFileSync(path.join(outDir, "junit.xml"), junitXml);
 
   let tsharkCommand = null;
-  const keyFile = wiresharkKeyFile(plan.console_input);
+  const keyFile = wiresharkKeyFile(consoleInput ?? plan.console_input);
   if (keyFile !== null) {
     fs.writeFileSync(path.join(outDir, WIRESHARK_UAT_NAME), keyFile);
     const pcapLink = runResult.result?.artifact_names?.["sim.pcap"];
