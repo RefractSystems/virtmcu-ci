@@ -54,6 +54,54 @@ function parseConsoleInput(raw) {
   return parsed;
 }
 
+function collectUsdaLayers(worldFile, repoRoot) {
+  const worldDir = path.dirname(worldFile);
+  const worldUsda = fs.readFileSync(worldFile, "utf8");
+  const worldLayers = {};
+  const visited = new Set([fs.realpathSync(worldFile)]);
+
+  function walk(usdaText, baseDir) {
+    const refRe = /@([^@\n]+\.usda)@/g;
+    let match;
+    while ((match = refRe.exec(usdaText)) !== null) {
+      const refPath = match[1].trim();
+      const resolved = path.resolve(baseDir, refPath);
+      const real = fs.realpathSync(resolved);
+      if (!real.startsWith(repoRoot + path.sep) && real !== repoRoot) {
+        throw new Error(`USDA layer reference '${refPath}' escapes repository root`);
+      }
+      const relKey = path.relative(worldDir, real).split(path.sep).join("/");
+      if (relKey.startsWith("..") || path.isAbsolute(relKey)) {
+        throw new Error(`USDA layer '${refPath}' must live under world directory '${worldDir}'`);
+      }
+      if (!visited.has(real)) {
+        visited.add(real);
+        const content = fs.readFileSync(real, "utf8");
+        worldLayers[relKey] = content;
+        walk(content, path.dirname(real));
+      }
+    }
+  }
+
+  walk(worldUsda, worldDir);
+  return { world_usda: worldUsda, world_layers: worldLayers };
+}
+
+function resolveScenarioWorldBundle(scenarioPath, scenarioUsda) {
+  const m = scenarioUsda.match(/^\s*custom\s+string\s+world\s*=\s*"([^"]+)"/m);
+  if (!m) return {};
+  const worldSpec = m[1].trim();
+  if (!worldSpec.endsWith(".usda")) return {};
+  const scenarioDir = path.dirname(scenarioPath);
+  const candidates = [path.resolve(scenarioDir, worldSpec), path.resolve(process.cwd(), worldSpec)];
+  const worldFile = candidates.find((p) => fs.existsSync(p));
+  if (!worldFile) {
+    throw new Error(`Referenced world USDA '${worldSpec}' not found`);
+  }
+  const repoRoot = fs.realpathSync(process.cwd());
+  return collectUsdaLayers(worldFile, repoRoot);
+}
+
 // The run spec in plan form plus the root its relative firmware paths resolve against.
 function resolveRunSpec(env) {
   const scenarioPath = readInput(env, "scenario", "VIRTMCU_SCENARIO");
@@ -75,10 +123,12 @@ function resolveRunSpec(env) {
     }
     const fullPath = path.resolve(scenarioPath);
     const scenario_usda = fs.readFileSync(fullPath, "utf8");
+    const worldBundle = resolveScenarioWorldBundle(fullPath, scenario_usda);
     return {
       plan: {
         name: path.basename(fullPath, ".usda"),
         scenario_usda,
+        ...worldBundle,
         firmware,
       },
       firmwareRoot: env.VIRTMCU_FIRMWARE_ROOT || process.cwd(),
@@ -108,6 +158,10 @@ function buildRunBody(plan, firmwareRoot) {
   if (plan.scenario_usda !== undefined) {
     return {
       scenario_usda: plan.scenario_usda,
+      ...(plan.world_usda !== undefined ? { world_usda: plan.world_usda } : {}),
+      ...(plan.world_layers && Object.keys(plan.world_layers).length > 0
+        ? { world_layers: plan.world_layers }
+        : {}),
       firmware: parseFirmware(plan.firmware, firmwareRoot),
     };
   }
