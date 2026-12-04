@@ -54,6 +54,10 @@ inputs:
     description: Directory to write downloaded artifacts and reports.
     required: false
     default: out
+  artifact-name:
+    description: Optional upload artifact name override (avoids 409 Conflict when a job runs the action twice).
+    required: false
+    default: ""
 outputs:
   access-token:
     description: The virtmcu access token. Masked in logs.
@@ -103,5 +107,5 @@ runs:
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       if: ${{ always() && (inputs.world != '' || inputs.scenario != '') }}
       with:
-        name: ${{ steps.run.outputs.run-name || inputs.world || 'virtmcu-scenario' }}
+        name: ${{ inputs.artifact-name || steps.run.outputs.run-name || inputs.world || 'virtmcu-scenario' }}
         path: ${{ inputs.out-dir || 'out' }}/
