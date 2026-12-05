@@ -671,6 +671,7 @@ export async function runCase({
     : Array.from({ length: runs }, (_, i) => path.join(outDir, `run${i + 1}`));
 
   const results = [];
+  let failedRun = null;
   for (let i = 0; i < runs; i++) {
     const res = await executeSingleRun({
       api,
@@ -683,24 +684,17 @@ export async function runCase({
     });
     results.push(res);
     if (res.outcome !== "pass" || res.exitCode !== 0) {
-      const primary = results[0];
-      if (output?.set) {
-        output.set("run-name", sanitizeArtifactName(res.scenarioName || plan.name));
-        output.set("run-id", res.runId);
-        output.set("outcome", res.outcome);
-        output.set("exit-code", res.exitCode);
-      }
-      const err = new Error(`Simulation failed${runs > 1 ? ` (run ${i + 1}/${runs})` : ""}: outcome=${res.outcome} (exit ${res.exitCode})`);
-      err.exitCode = res.exitCode || 1;
-      throw err;
+      failedRun = { index: i, res };
+      break;
     }
   }
 
-  const primary = results[0];
+  const primaryIdx = failedRun ? failedRun.index : 0;
+  const primary = results[primaryIdx];
   if (runs > 1) {
-    // Mirror run1 files to top-level outDir so artifact uploaders and downstream tools find them directly.
-    for (const entry of fs.readdirSync(runDirs[0], { withFileTypes: true })) {
-      const src = path.join(runDirs[0], entry.name);
+    // Mirror primary run files to top-level outDir so artifact uploaders and downstream tools find them directly.
+    for (const entry of fs.readdirSync(runDirs[primaryIdx], { withFileTypes: true })) {
+      const src = path.join(runDirs[primaryIdx], entry.name);
       const dst = path.join(outDir, entry.name);
       if (entry.isDirectory()) {
         fs.cpSync(src, dst, { recursive: true });
@@ -711,31 +705,44 @@ export async function runCase({
   }
 
   let determinismInfo = null;
-  if (verifyDeterminism) {
-    const pcapPaths = runDirs.map((d) => resolveArtifactFile(d, "sim.pcap"));
-    if (pcapPaths.some((p) => !p)) {
-      throw new Error("verify-determinism: sim.pcap not found in all run outputs");
-    }
-    const hashes = pcapPaths.map((p) =>
-      crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex")
-    );
-    for (let i = 1; i < hashes.length; i++) {
-      if (hashes[i] !== hashes[0]) {
-        throw new Error(
-          `determinism mismatch in sim.pcap: run1=${hashes[0]} != run${i + 1}=${hashes[i]}`
-        );
+  if (!failedRun && verifyDeterminism) {
+    let checkedAny = false;
+    let primarySha = null;
+    for (const artName of ["sim.pcap", "console.jsonl"]) {
+      const artPaths = runDirs.map((d) => resolveArtifactFile(d, artName));
+      const presentCount = artPaths.filter(Boolean).length;
+      if (presentCount === 0) continue;
+      if (presentCount !== artPaths.length) {
+        throw new Error(`verify-determinism: ${artName} missing in some run outputs`);
+      }
+      checkedAny = true;
+      const hashes = artPaths.map((p) =>
+        crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex")
+      );
+      for (let i = 1; i < hashes.length; i++) {
+        if (hashes[i] !== hashes[0]) {
+          throw new Error(
+            `determinism mismatch in ${artName}: run1=${hashes[0]} != run${i + 1}=${hashes[i]}`
+          );
+        }
+      }
+      if (artName === "sim.pcap" || primarySha === null) {
+        primarySha = hashes[0];
       }
     }
-    determinismInfo = { runs, sha256: hashes[0] };
+    if (!checkedAny) {
+      throw new Error("verify-determinism: neither sim.pcap nor console.jsonl found in run outputs");
+    }
+    determinismInfo = { runs, sha256: primarySha };
     if (output?.set) {
-      output.set("determinism-sha256", hashes[0]);
+      output.set("determinism-sha256", primarySha);
     }
   }
 
   let pcapFrames = null;
   const primaryPcap = resolveArtifactFile(outDir, "sim.pcap");
   if (primaryPcap) {
-    if (assertPcapFrames !== null) {
+    if (!failedRun && assertPcapFrames !== null) {
       pcapFrames = parsePcapFrameCount(fs.readFileSync(primaryPcap));
     } else {
       try {
@@ -746,7 +753,7 @@ export async function runCase({
       output.set("pcap-frames", String(pcapFrames));
     }
   }
-  if (assertPcapFrames !== null) {
+  if (!failedRun && assertPcapFrames !== null) {
     if (pcapFrames === null) {
       throw new Error(`assert-pcap-frames=${assertPcapFrames} required sim.pcap, but none was produced`);
     }
@@ -815,6 +822,12 @@ export async function runCase({
     try {
       fs.appendFileSync(stepSummaryFile, summaryMd + "\n");
     } catch (_) {}
+  }
+
+  if (failedRun) {
+    const err = new Error(`Simulation failed${runs > 1 ? ` (run ${failedRun.index + 1}/${runs})` : ""}: outcome=${failedRun.res.outcome} (exit ${failedRun.res.exitCode})`);
+    err.exitCode = failedRun.res.exitCode || 1;
+    throw err;
   }
 
   return 0;
