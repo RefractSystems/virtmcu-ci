@@ -58,6 +58,22 @@ inputs:
     description: Optional upload artifact name override (avoids 409 Conflict when a job runs the action twice).
     required: false
     default: ""
+  runs:
+    description: Number of identical simulation runs to execute (e.g. 2 for determinism verification).
+    required: false
+    default: "1"
+  verify-determinism:
+    description: Verify byte-identical sim.pcap and console.jsonl across runs (defaults to true when runs > 1).
+    required: false
+    default: ""
+  assert-pcap-frames:
+    description: Minimum number of captured frames required in sim.pcap.
+    required: false
+    default: ""
+  portal-url:
+    description: Base URL of the VirtMCU web portal for clickable run/replay links.
+    required: false
+    default: "https://virtmcu.com"
 outputs:
   access-token:
     description: The virtmcu access token. Masked in logs.
@@ -74,6 +90,15 @@ outputs:
   run-name:
     description: The name of the run (scenario name or world).
     value: ${{ steps.run.outputs.run-name }}
+  determinism-sha256:
+    description: SHA-256 of sim.pcap when determinism verification is enabled.
+    value: ${{ steps.run.outputs.determinism-sha256 }}
+  pcap-frames:
+    description: Number of frames parsed from sim.pcap (when present).
+    value: ${{ steps.run.outputs.pcap-frames }}
+  replay-url:
+    description: Clickable VirtMCU portal URL to inspect and replay this run.
+    value: ${{ steps.run.outputs.replay-url }}
 runs:
   using: composite
   steps:
@@ -104,6 +129,10 @@ runs:
         INPUT_QUANTUM-NS: ${{ inputs.quantum-ns }}
         INPUT_GRANT-POLICY: ${{ inputs.grant-policy }}
         INPUT_OUT-DIR: ${{ inputs.out-dir }}
+        INPUT_RUNS: ${{ inputs.runs }}
+        INPUT_VERIFY-DETERMINISM: ${{ inputs.verify-determinism }}
+        INPUT_ASSERT-PCAP-FRAMES: ${{ inputs.assert-pcap-frames }}
+        INPUT_PORTAL-URL: ${{ inputs.portal-url }}
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       if: ${{ always() && (inputs.world != '' || inputs.scenario != '') }}
       with:

@@ -1,4 +1,5 @@
 // Simulation run client for virtmcu-ci action (POST /v1/runs, poll status, download artifacts, emit JUnit + Step Summary).
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -245,11 +246,126 @@ export function wiresharkKeyFile(consoleInput) {
   return [...keys].map((k) => `"${k}","1","Thread hash"\n`).join("");
 }
 
-export function formatSummary({ outcome, exitCode, finalVtimeNs = 0, fault = null, artifacts = [], tsharkCommand = null }) {
+export function parsePcapFrameCount(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 24) {
+    throw new Error(`pcap too short (${buf ? buf.length : 0} bytes < 24-byte header)`);
+  }
+  const magicLE = buf.readUInt32LE(0);
+  let littleEndian;
+  if (magicLE === 0xa1b2c3d4) {
+    littleEndian = true;
+  } else if (magicLE === 0xd4c3b2a1) {
+    littleEndian = false;
+  } else {
+    throw new Error(`bad pcap magic: 0x${magicLE.toString(16)}`);
+  }
+  let off = 24;
+  let frames = 0;
+  while (off + 16 <= buf.length) {
+    const inclLen = littleEndian ? buf.readUInt32LE(off + 8) : buf.readUInt32BE(off + 8);
+    if (off + 16 + inclLen > buf.length) {
+      throw new Error(`truncated pcap frame ${frames + 1} at offset ${off}`);
+    }
+    off += 16 + inclLen;
+    frames += 1;
+  }
+  return frames;
+}
+
+export function parseWorldTopologyMermaid(worldUsda) {
+  if (!worldUsda || typeof worldUsda !== "string") return null;
+  const nodeMatches = [...worldUsda.matchAll(/def\s+"(node\d+)"[\s\S]*?(?=\n\s{4,8}def\s+"|\n\s{4}def\s+"topology")/g)];
+  const nodes = new Map();
+  for (const m of nodeMatches) {
+    const name = m[1];
+    const mcuMatch = m[0].match(/string\s+mcu\s*=\s*"([^"]+)"/);
+    nodes.set(name, mcuMatch ? mcuMatch[1] : "mcu");
+  }
+  const linksSection = worldUsda.match(/def\s+"links"\s*\{([\s\S]*?)\n\s{4}\}/);
+  if (!linksSection) return null;
+
+  const lines = ["flowchart LR"];
+  for (const [name, mcu] of nodes.entries()) {
+    lines.push(`  ${name}["${name} (${mcu})"]`);
+  }
+  const linkBlocks = linksSection[1].matchAll(/def\s+"([^"]+)"\s*\{([\s\S]*?)\n\s{12}\}/g);
+  let edgeCount = 0;
+  for (const lb of linkBlocks) {
+    const linkName = lb[1];
+    const body = lb[2];
+    const typeMatch = body.match(/string\s+type\s*=\s*"([^"]+)"/);
+    const linkType = typeMatch ? typeMatch[1] : "link";
+    if (linkType === "uart" || linkType === "physics-sensor") continue;
+    const relMatch = body.match(/rel\s+nodes\s*=\s*\[([^\]]+)\]/);
+    if (!relMatch) continue;
+    const targets = [...relMatch[1].matchAll(/<\/world\/nodes\/([^>]+)>/g)].map((r) => r[1]);
+    if (targets.length === 2) {
+      lines.push(`  ${targets[0]} <-->|"${linkName} (${linkType})"| ${targets[1]}`);
+      edgeCount += 1;
+    } else if (targets.length > 2) {
+      const hubId = `hub_${linkName}`;
+      lines.push(`  ${hubId}(("${linkName} (${linkType})"))`);
+      for (const t of targets) {
+        lines.push(`  ${t} --- ${hubId}`);
+      }
+      edgeCount += 1;
+    }
+  }
+  return edgeCount > 0 ? lines.join("\n") : null;
+}
+
+export function resolveArtifactFile(runDir, friendlyName) {
+  const runJsonPath = path.join(runDir, "run.json");
+  if (fs.existsSync(runJsonPath)) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(runJsonPath, "utf8"));
+      const names = (meta.result || meta).artifact_names || {};
+      if (names[friendlyName]) {
+        const p = path.join(runDir, "artifacts", path.basename(names[friendlyName]));
+        if (fs.existsSync(p)) return p;
+      }
+    } catch (_) {}
+  }
+  for (const cand of [
+    path.join(runDir, friendlyName),
+    path.join(runDir, "artifacts", friendlyName),
+  ]) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return null;
+}
+
+export function formatSummary({
+  outcome,
+  exitCode,
+  finalVtimeNs = 0,
+  fault = null,
+  artifacts = [],
+  tsharkCommand = null,
+  replayUrl = null,
+  determinism = null,
+  pcapFrames = null,
+  topologyMermaid = null,
+  consoleSummary = null,
+}) {
   let out = "# VirtMCU Simulation Run Summary\n\n";
   out += `- **Outcome**: ${outcome}\n`;
   out += `- **Exit Code**: ${exitCode}\n`;
   out += `- **Final Virtual Time**: ${finalVtimeNs} ns\n`;
+  if (determinism) {
+    out += `- **Determinism**: Bit-identical x${determinism.runs} (\`sha256:${determinism.sha256}\`)\n`;
+  }
+  if (typeof pcapFrames === "number") {
+    out += `- **Captured Frames**: ${pcapFrames} frame(s) in \`sim.pcap\`\n`;
+  }
+  if (replayUrl) {
+    out += `- **Inspect / Replay on VirtMCU**: [Open in VirtMCU](${replayUrl})\n`;
+  }
+
+  if (topologyMermaid) {
+    out += "\n## World Topology\n\n";
+    out += `\`\`\`mermaid\n${topologyMermaid}\n\`\`\`\n`;
+  }
 
   if (fault) {
     out += "\n## Fault Details\n\n";
@@ -257,6 +373,15 @@ export function formatSummary({ outcome, exitCode, finalVtimeNs = 0, fault = nul
     out += `- **CFSR**: 0x${fault.cfsr.toString(16)}\n`;
     out += `- **HFSR**: 0x${fault.hfsr.toString(16)}\n`;
     out += `- **BFAR**: 0x${fault.bfar.toString(16)}\n`;
+  }
+
+  if (consoleSummary && Object.keys(consoleSummary).length > 0) {
+    out += "\n## Console Output\n\n";
+    for (const [node, text] of Object.entries(consoleSummary).sort(([a], [b]) => a.localeCompare(b))) {
+      const trimmed = String(text || "").trim();
+      const tail = trimmed.length > 1500 ? `...\n${trimmed.slice(-1500)}` : trimmed;
+      out += `<details><summary>node${node}</summary>\n\n\`\`\`\n${tail}\n\`\`\`\n\n</details>\n\n`;
+    }
   }
 
   if (artifacts && artifacts.length > 0) {
@@ -428,14 +553,68 @@ export async function downloadArtifacts({
     });
 
     if (res.ok) {
-      const arrayBuffer = await res.arrayBuffer();
-      fs.writeFileSync(path.join(artifactsDir, filename), Buffer.from(arrayBuffer));
+      const data = Buffer.from(await res.arrayBuffer());
+      fs.writeFileSync(path.join(artifactsDir, filename), data);
+    }
+  }
+
+  const artNames = runResult.result?.artifact_names ?? runResult.artifact_names ?? {};
+  for (const [friendlyName, apiPath] of Object.entries(artNames)) {
+    const src = path.join(artifactsDir, path.basename(apiPath));
+    if (fs.existsSync(src)) {
+      const safeName = path.basename(friendlyName);
+      fs.copyFileSync(src, path.join(outDir, safeName));
     }
   }
 }
 
 function sanitizeArtifactName(name) {
   return String(name).replace(/[:/\\?"<>|*]/g, "-");
+}
+
+async function executeSingleRun({
+  api,
+  accessToken,
+  body,
+  targetOutDir,
+  fetchImpl,
+  pollIntervalMs,
+  pollTimeoutMs,
+}) {
+  fs.mkdirSync(targetOutDir, { recursive: true });
+  const { runId, scenarioName, consoleInput } = await submitRun({ api, accessToken, body, fetchImpl });
+  const runResult = await pollRun({
+    api,
+    accessToken,
+    runId,
+    fetchImpl,
+    pollIntervalMs,
+    pollTimeoutMs,
+  });
+
+  const outcome = runResult.outcome || runResult.result?.outcome || "unknown";
+  const exitCode = typeof runResult.exit_code === "number"
+    ? runResult.exit_code
+    : typeof runResult.result?.exit_code === "number"
+    ? runResult.result.exit_code
+    : outcome === "pass"
+    ? 0
+    : 1;
+
+  await downloadArtifacts({ api, accessToken, runResult, outDir: targetOutDir, fetchImpl });
+
+  return {
+    runId,
+    scenarioName,
+    consoleInput,
+    runResult,
+    outcome,
+    exitCode,
+    consoles: runResult.result?.console || runResult.console || {},
+    finalVtimeNs: runResult.result?.final_vtime_ns || runResult.final_vtime_ns || 0,
+    fault: runResult.result?.fault || runResult.fault || null,
+    artifactList: runResult.result?.artifacts || runResult.artifacts || [],
+  };
 }
 
 export async function runCase({
@@ -459,78 +638,175 @@ export async function runCase({
     }
   }
 
+  const runsRaw = readInput(env, "runs", "VIRTMCU_RUNS");
+  const runs = runsRaw ? parseInt(runsRaw, 10) : 1;
+  if (Number.isNaN(runs) || runs < 1) {
+    throw new Error(`runs must be >= 1, got ${JSON.stringify(runsRaw)}`);
+  }
+
+  const verifyDetRaw = readInput(env, "verify-determinism", "VIRTMCU_VERIFY_DETERMINISM");
+  const verifyDeterminism = verifyDetRaw !== undefined
+    ? verifyDetRaw === "true" || verifyDetRaw === "1"
+    : runs > 1;
+  if (verifyDeterminism && runs < 2) {
+    throw new Error("verify-determinism requires runs >= 2");
+  }
+
+  const assertPcapRaw = readInput(env, "assert-pcap-frames", "VIRTMCU_ASSERT_PCAP_FRAMES");
+  const assertPcapFrames = assertPcapRaw !== undefined ? parseInt(assertPcapRaw, 10) : null;
+  if (assertPcapFrames !== null && (Number.isNaN(assertPcapFrames) || assertPcapFrames < 0)) {
+    throw new Error(`assert-pcap-frames must be >= 0, got ${JSON.stringify(assertPcapRaw)}`);
+  }
+
+  const portalUrl = readInput(env, "portal-url", "VIRTMCU_PORTAL_URL") ?? "https://virtmcu.com";
+
   const { plan, firmwareRoot } = resolveRunSpec(env);
   const body = buildRunBody(plan, firmwareRoot);
 
   const outDir = readInput(env, "out-dir", "VIRTMCU_OUT_DIR") ?? "out";
   fs.mkdirSync(outDir, { recursive: true });
 
-  const { runId, scenarioName, consoleInput } = await submitRun({ api, accessToken, body, fetchImpl });
-  if (output?.set) {
-    output.set("run-name", sanitizeArtifactName(scenarioName || plan.name));
-    output.set("run-id", runId);
+  const runDirs = runs === 1
+    ? [outDir]
+    : Array.from({ length: runs }, (_, i) => path.join(outDir, `run${i + 1}`));
+
+  const results = [];
+  for (let i = 0; i < runs; i++) {
+    const res = await executeSingleRun({
+      api,
+      accessToken,
+      body,
+      targetOutDir: runDirs[i],
+      fetchImpl,
+      pollIntervalMs,
+      pollTimeoutMs,
+    });
+    results.push(res);
+    if (res.outcome !== "pass" || res.exitCode !== 0) {
+      const primary = results[0];
+      if (output?.set) {
+        output.set("run-name", sanitizeArtifactName(res.scenarioName || plan.name));
+        output.set("run-id", res.runId);
+        output.set("outcome", res.outcome);
+        output.set("exit-code", res.exitCode);
+      }
+      const err = new Error(`Simulation failed${runs > 1 ? ` (run ${i + 1}/${runs})` : ""}: outcome=${res.outcome} (exit ${res.exitCode})`);
+      err.exitCode = res.exitCode || 1;
+      throw err;
+    }
   }
 
-  const runResult = await pollRun({
-    api,
-    accessToken,
-    runId,
-    fetchImpl,
-    pollIntervalMs,
-    pollTimeoutMs,
-  });
-
-  const outcome = runResult.outcome || runResult.result?.outcome || "unknown";
-  const exitCode = typeof runResult.exit_code === "number"
-    ? runResult.exit_code
-    : typeof runResult.result?.exit_code === "number"
-    ? runResult.result.exit_code
-    : outcome === "pass"
-    ? 0
-    : 1;
-
-  if (output?.set) {
-    output.set("outcome", outcome);
-    output.set("exit-code", exitCode);
+  const primary = results[0];
+  if (runs > 1) {
+    // Mirror run1 files to top-level outDir so artifact uploaders and downstream tools find them directly.
+    for (const entry of fs.readdirSync(runDirs[0], { withFileTypes: true })) {
+      const src = path.join(runDirs[0], entry.name);
+      const dst = path.join(outDir, entry.name);
+      if (entry.isDirectory()) {
+        fs.cpSync(src, dst, { recursive: true });
+      } else {
+        fs.copyFileSync(src, dst);
+      }
+    }
   }
 
-  await downloadArtifacts({ api, accessToken, runResult, outDir, fetchImpl });
+  let determinismInfo = null;
+  if (verifyDeterminism) {
+    const pcapPaths = runDirs.map((d) => resolveArtifactFile(d, "sim.pcap"));
+    if (pcapPaths.some((p) => !p)) {
+      throw new Error("verify-determinism: sim.pcap not found in all run outputs");
+    }
+    const hashes = pcapPaths.map((p) =>
+      crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex")
+    );
+    for (let i = 1; i < hashes.length; i++) {
+      if (hashes[i] !== hashes[0]) {
+        throw new Error(
+          `determinism mismatch in sim.pcap: run1=${hashes[0]} != run${i + 1}=${hashes[i]}`
+        );
+      }
+    }
+    determinismInfo = { runs, sha256: hashes[0] };
+    if (output?.set) {
+      output.set("determinism-sha256", hashes[0]);
+    }
+  }
+
+  let pcapFrames = null;
+  const primaryPcap = resolveArtifactFile(outDir, "sim.pcap");
+  if (primaryPcap) {
+    if (assertPcapFrames !== null) {
+      pcapFrames = parsePcapFrameCount(fs.readFileSync(primaryPcap));
+    } else {
+      try {
+        pcapFrames = parsePcapFrameCount(fs.readFileSync(primaryPcap));
+      } catch (_) {}
+    }
+    if (pcapFrames !== null && output?.set) {
+      output.set("pcap-frames", String(pcapFrames));
+    }
+  }
+  if (assertPcapFrames !== null) {
+    if (pcapFrames === null) {
+      throw new Error(`assert-pcap-frames=${assertPcapFrames} required sim.pcap, but none was produced`);
+    }
+    if (pcapFrames < assertPcapFrames) {
+      throw new Error(`assert-pcap-frames failed: got ${pcapFrames} frame(s), expected >= ${assertPcapFrames}`);
+    }
+  }
+
+  const worldRef = plan.world || (plan.world_path ? path.basename(plan.world_path, ".usda") : primary.scenarioName || plan.name);
+  const replayParams = new URLSearchParams();
+  if (worldRef) replayParams.set("world", worldRef);
+  if (env.GITHUB_REPOSITORY) replayParams.set("gh_repo", env.GITHUB_REPOSITORY);
+  if (env.GITHUB_RUN_ID) replayParams.set("gh_run", env.GITHUB_RUN_ID);
+  if (primary.runId) replayParams.set("run_id", primary.runId);
+  const replayUrl = `${portalUrl.replace(/\/+$/, "")}/replay?${replayParams.toString()}`;
+
+  if (output?.set) {
+    output.set("run-name", sanitizeArtifactName(primary.scenarioName || plan.name));
+    output.set("run-id", primary.runId);
+    output.set("outcome", primary.outcome);
+    output.set("exit-code", primary.exitCode);
+    output.set("replay-url", replayUrl);
+  }
 
   let combinedConsole = "";
-  const consoles = runResult.result?.console || runResult.console || {};
-  for (const [node, text] of Object.entries(consoles)) {
+  for (const [node, text] of Object.entries(primary.consoles)) {
     combinedConsole += `[node ${node}]:\n${text}\n`;
   }
 
-  const finalVtimeNs = runResult.result?.final_vtime_ns || runResult.final_vtime_ns || 0;
-  const fault = runResult.result?.fault || runResult.fault || null;
-  const artifactList = runResult.result?.artifacts || runResult.artifacts || [];
-
   const junitXml = formatJunit({
-    outcome,
-    exitCode,
+    outcome: primary.outcome,
+    exitCode: primary.exitCode,
     consoleText: combinedConsole,
-    finalVtimeNs,
-    fault,
+    finalVtimeNs: primary.finalVtimeNs,
+    fault: primary.fault,
   });
   fs.writeFileSync(path.join(outDir, "junit.xml"), junitXml);
 
   let tsharkCommand = null;
-  const keyFile = wiresharkKeyFile(consoleInput ?? plan.console_input);
+  const keyFile = wiresharkKeyFile(primary.consoleInput ?? plan.console_input);
   if (keyFile !== null) {
     fs.writeFileSync(path.join(outDir, WIRESHARK_UAT_NAME), keyFile);
-    const pcapLink = runResult.result?.artifact_names?.["sim.pcap"];
-    const pcap = pcapLink ? path.join("artifacts", path.basename(pcapLink)) : "artifacts/<sim.pcap digest>";
+    const pcap = primaryPcap ? path.relative(outDir, primaryPcap) : "sim.pcap";
     tsharkCommand = `tshark -o "uat:ieee802154_keys:${WIRESHARK_UAT_NAME}" -o wpan.802154_fcs_ok:FALSE -r ${pcap} -Y mle`;
   }
 
+  const topologyMermaid = parseWorldTopologyMermaid(plan.world_usda);
+
   const summaryMd = formatSummary({
-    outcome,
-    exitCode,
-    finalVtimeNs,
-    fault,
-    artifacts: artifactList,
+    outcome: primary.outcome,
+    exitCode: primary.exitCode,
+    finalVtimeNs: primary.finalVtimeNs,
+    fault: primary.fault,
+    artifacts: primary.artifactList,
     tsharkCommand,
+    replayUrl,
+    determinism: determinismInfo,
+    pcapFrames,
+    topologyMermaid,
+    consoleSummary: primary.consoles,
   });
   fs.writeFileSync(path.join(outDir, "summary.md"), summaryMd);
 
@@ -539,13 +815,6 @@ export async function runCase({
     try {
       fs.appendFileSync(stepSummaryFile, summaryMd + "\n");
     } catch (_) {}
-  }
-
-  const success = outcome === "pass" && exitCode === 0;
-  if (!success) {
-    const err = new Error(`Simulation failed: outcome=${outcome} (exit ${exitCode})`);
-    err.exitCode = exitCode || 1;
-    throw err;
   }
 
   return 0;
