@@ -770,6 +770,42 @@ export async function runCase({
   if (primary.runId) replayParams.set("run_id", primary.runId);
   const replayUrl = `${portalUrl.replace(/\/+$/, "")}/replay?${replayParams.toString()}`;
 
+  if (portalUrl && accessToken && primary.runId) {
+    try {
+      const runJsonPath = path.join(outDir, "run.json");
+      const runJsonPayload = fs.existsSync(runJsonPath)
+        ? JSON.parse(fs.readFileSync(runJsonPath, "utf8"))
+        : { outcome: primary.outcome, exit_code: primary.exitCode, final_vtime_ns: primary.finalVtimeNs };
+      const regRes = await fetchImpl(`${portalUrl.replace(/\/+$/, "")}/api/ci-runs`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          runId: primary.runId,
+          world: worldRef,
+          scenario: primary.scenarioName || plan.name || "",
+          ghRepo: env.GITHUB_REPOSITORY || "",
+          ghRun: env.GITHUB_RUN_ID || "",
+          ghSha: env.GITHUB_SHA || "",
+          outcome: primary.outcome,
+          runJson: runJsonPayload,
+          consoleJson: primary.consoles || {},
+        }),
+      });
+      if (regRes.ok) {
+        const regData = await regRes.json();
+        const visLabel = regData.isPublic ? "public (any signed-in user)" : "private (owner only)";
+        console.log(`[virtmcu-ci] recorded session saved [${visLabel}]: ${replayUrl}`);
+      } else {
+        console.warn(`[virtmcu-ci] warning: portal run registration returned HTTP ${regRes.status}`);
+      }
+    } catch (err) {
+      console.warn(`[virtmcu-ci] warning: failed to register CI run on portal: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   if (output?.set) {
     output.set("run-name", sanitizeArtifactName(primary.scenarioName || plan.name));
     output.set("run-id", primary.runId);
