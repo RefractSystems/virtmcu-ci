@@ -446,6 +446,47 @@ export function parseFirmware(input, firmwareRoot = "") {
   return result;
 }
 
+function parseCapacityRetryMsFromText(status, text) {
+  const isCapacityStatus = status === 409 || status === 429 || status === 503;
+  if (!isCapacityStatus) return null;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch (_) {}
+  const errObj = parsed?.error && typeof parsed.error === "object" ? parsed.error : parsed;
+  const code = String(errObj?.code || "").toLowerCase();
+  const msg = String(errObj?.message || text || "");
+  const isCapacity =
+    code === "at_capacity" ||
+    /AtCapacity/i.test(msg) ||
+    status === 429 ||
+    status === 503;
+  if (!isCapacity) return null;
+  const retrySec =
+    typeof errObj?.retry_after_s === "number"
+      ? errObj.retry_after_s
+      : typeof parsed?.retry_after_s === "number"
+      ? parsed.retry_after_s
+      : Number(msg.match(/retry_after_s:\s*(\d+)/i)?.[1]);
+  return Number.isFinite(retrySec) && retrySec > 0 ? retrySec * 1000 : 30_000;
+}
+
+function parseCapacityRetryMsFromResult(runResult) {
+  if (!runResult) return null;
+  const outcome = runResult.outcome || runResult.result?.outcome;
+  if (outcome !== "error" && runResult.status !== "error") return null;
+  const errStr = String(runResult.error || runResult.result?.error || "");
+  const isCapacity =
+    /AtCapacity/i.test(errStr) ||
+    String(runResult.error_code || "").toLowerCase() === "at_capacity";
+  if (!isCapacity) return null;
+  const retrySec =
+    typeof runResult.retry_after_s === "number"
+      ? runResult.retry_after_s
+      : Number(errStr.match(/retry_after_s:\s*(\d+)/i)?.[1]);
+  return Number.isFinite(retrySec) && retrySec > 0 ? retrySec * 1000 : 30_000;
+}
+
 export async function submitRun({ api, accessToken, body, fetchImpl = fetch }) {
   const url = `${api.replace(/\/+$/, "")}/v1/runs`;
   const res = await fetchImpl(url, {
@@ -462,6 +503,7 @@ export async function submitRun({ api, accessToken, body, fetchImpl = fetch }) {
     const err = new Error(`HTTP ${res.status}: ${text}`);
     err.status = res.status;
     err.exitCode = 1;
+    err.retryAfterMs = parseCapacityRetryMsFromText(res.status, text);
     throw err;
   }
 
@@ -588,41 +630,72 @@ async function executeSingleRun({
   fetchImpl,
   pollIntervalMs,
   pollTimeoutMs,
+  sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  jitterFn = Math.random,
+  maxCapacityRetries = 5,
 }) {
   fs.mkdirSync(targetOutDir, { recursive: true });
-  const { runId, scenarioName, consoleInput } = await submitRun({ api, accessToken, body, fetchImpl });
-  const runResult = await pollRun({
-    api,
-    accessToken,
-    runId,
-    fetchImpl,
-    pollIntervalMs,
-    pollTimeoutMs,
-  });
+  for (let attempt = 0; ; attempt++) {
+    let runId;
+    let scenarioName;
+    let consoleInput;
+    let runResult;
+    try {
+      ({ runId, scenarioName, consoleInput } = await submitRun({ api, accessToken, body, fetchImpl }));
+      runResult = await pollRun({
+        api,
+        accessToken,
+        runId,
+        fetchImpl,
+        pollIntervalMs,
+        pollTimeoutMs,
+      });
+    } catch (err) {
+      if (err?.retryAfterMs != null && attempt < maxCapacityRetries) {
+        const waitMs = err.retryAfterMs + Math.round(jitterFn() * 3000);
+        console.log(
+          `[virtmcu-ci] engine at capacity, retrying in ${(waitMs / 1000).toFixed(1)}s (attempt ${attempt + 1}/${maxCapacityRetries})`,
+        );
+        await sleepImpl(waitMs);
+        continue;
+      }
+      throw err;
+    }
 
-  const outcome = runResult.outcome || runResult.result?.outcome || "unknown";
-  const exitCode = typeof runResult.exit_code === "number"
-    ? runResult.exit_code
-    : typeof runResult.result?.exit_code === "number"
-    ? runResult.result.exit_code
-    : outcome === "pass"
-    ? 0
-    : 1;
+    const capacityRetryMs = parseCapacityRetryMsFromResult(runResult);
+    if (capacityRetryMs !== null && attempt < maxCapacityRetries) {
+      const waitMs = capacityRetryMs + Math.round(jitterFn() * 3000);
+      console.log(
+        `[virtmcu-ci] engine at capacity (${runResult.error || "AtCapacity"}), retrying in ${(waitMs / 1000).toFixed(1)}s (attempt ${attempt + 1}/${maxCapacityRetries})`,
+      );
+      await sleepImpl(waitMs);
+      continue;
+    }
 
-  await downloadArtifacts({ api, accessToken, runResult, outDir: targetOutDir, fetchImpl });
+    const outcome = runResult.outcome || runResult.result?.outcome || "unknown";
+    const exitCode = typeof runResult.exit_code === "number"
+      ? runResult.exit_code
+      : typeof runResult.result?.exit_code === "number"
+      ? runResult.result.exit_code
+      : outcome === "pass"
+      ? 0
+      : 1;
 
-  return {
-    runId,
-    scenarioName,
-    consoleInput,
-    runResult,
-    outcome,
-    exitCode,
-    consoles: runResult.result?.console || runResult.console || {},
-    finalVtimeNs: runResult.result?.final_vtime_ns || runResult.final_vtime_ns || 0,
-    fault: runResult.result?.fault || runResult.fault || null,
-    artifactList: runResult.result?.artifacts || runResult.artifacts || [],
-  };
+    await downloadArtifacts({ api, accessToken, runResult, outDir: targetOutDir, fetchImpl });
+
+    return {
+      runId,
+      scenarioName,
+      consoleInput,
+      runResult,
+      outcome,
+      exitCode,
+      consoles: runResult.result?.console || runResult.console || {},
+      finalVtimeNs: runResult.result?.final_vtime_ns || runResult.final_vtime_ns || 0,
+      fault: runResult.result?.fault || runResult.fault || null,
+      artifactList: runResult.result?.artifacts || runResult.artifacts || [],
+    };
+  }
 }
 
 export async function runCase({
@@ -631,6 +704,9 @@ export async function runCase({
   output,
   pollIntervalMs = 1000,
   pollTimeoutMs = 300000,
+  sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  jitterFn = Math.random,
+  maxCapacityRetries = 5,
 }) {
   const api = readInput(env, "api", "VIRTMCU_API");
   if (!api) throw new Error("INPUT_API or VIRTMCU_API is required");
@@ -689,6 +765,9 @@ export async function runCase({
       fetchImpl,
       pollIntervalMs,
       pollTimeoutMs,
+      sleepImpl,
+      jitterFn,
+      maxCapacityRetries,
     });
     results.push(res);
     if (res.outcome !== "pass" || res.exitCode !== 0) {
