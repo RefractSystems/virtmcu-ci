@@ -504,6 +504,14 @@ export async function pollRun({
 
     if (!res.ok) {
       const text = await res.text();
+      const elapsed = Date.now() - start;
+      const transient404 = res.status === 404 && elapsed < 15_000;
+      const transientGateway = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+      if ((transient404 || transientGateway) && elapsed < pollTimeoutMs) {
+        await new Promise((resolve) => setTimeout(resolve, currentIntervalMs));
+        currentIntervalMs = Math.min(currentIntervalMs * 2, pollIntervalMs);
+        continue;
+      }
       const err = new Error(`HTTP ${res.status}: ${text}`);
       err.status = res.status;
       err.exitCode = 1;
